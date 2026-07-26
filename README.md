@@ -20,12 +20,6 @@ probably fine behind a robust reverse proxy in production.
 - Server-Sent Events (SSE), behind the `sse` Cargo feature
 - WebSockets (RFC 6455), behind the `ws` Cargo feature
 
-Both are opt-in; enable them in `Cargo.toml`:
-
-```toml
-tinyweb = { version = "0.10", features = ["sse", "ws"] }
-```
-
 ## Limitations
 
 Each idle keep-alive connection holds a worker thread for the duration of `idle_timeout` (default 30 s).
