@@ -16,3 +16,33 @@ log = "0.4.4"
 ctrlc = "3"
 env_logger = "0.11.11"
 matchit = "0.9.2"
+
+[features]
+default = []
+sse = []
+ws = []
+
+[package.metadata.docs.rs]
+all-features = true
+
+[[example]]
+name = "sse"
+required-features = ["sse"]
+
+[[example]]
+name = "ws_echo"
+required-features = ["ws"]
+
+[[example]]
+name = "autobahn"
+required-features = ["ws"]
+
+[[test]]
+name = "sse"
+path = "tests/sse.rs"
+required-features = ["sse"]
+
+[[test]]
+name = "ws"
+path = "tests/ws.rs"
+required-features = ["ws"]

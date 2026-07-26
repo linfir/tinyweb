@@ -10,13 +10,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "sse")]
+use crate::sse::{SseResponse, SseWriter, send_sse_headers};
 use crate::{
     date::Date,
     request::{self, Request},
     response::Response,
-    sse::{SseResponse, SseWriter, send_sse_headers},
     threadpool::ThreadPool,
-    types::{HeaderName, HeaderValue, Method, StatusCode},
+    types::{Method, StatusCode},
+};
+#[cfg(feature = "ws")]
+use crate::{
+    types::{HeaderName, HeaderValue},
     ws::{WebSocket, WsResponse, send_upgrade_headers},
 };
 
@@ -56,6 +61,7 @@ pub struct Config {
     /// Maximum WebSocket message size in bytes.
     /// A larger message closes the connection with status 1009.
     /// Default: 1048576 (1 MB).
+    #[cfg(feature = "ws")]
     pub max_ws_message_size: usize,
     /// Emit a `log::info!` line for every completed request (peer IP, method, path, status, latency).
     /// Default: `true`.
@@ -74,6 +80,7 @@ impl Config {
             self.shutdown_timeout.is_none_or(|t| !t.is_zero()),
             "shutdown_timeout must be > 0; use None to wait indefinitely"
         );
+        #[cfg(feature = "ws")]
         assert!(
             self.max_ws_message_size > 0,
             "max_ws_message_size must be > 0"
@@ -96,6 +103,7 @@ impl Default for Config {
             shutdown_timeout: Some(Duration::from_secs(2)),
             max_body_size: 64 * 1024,
             max_header_size: 8 * 1024,
+            #[cfg(feature = "ws")]
             max_ws_message_size: 1024 * 1024,
             access_log: true,
         }
@@ -186,7 +194,9 @@ impl Drop for ConnGuard {
 
 enum AnyResponseImpl {
     Regular(Response),
+    #[cfg(feature = "sse")]
     Sse(SseResponse),
+    #[cfg(feature = "ws")]
     Ws(WsResponse),
 }
 
@@ -199,12 +209,14 @@ impl From<Response> for AnyResponse {
     }
 }
 
+#[cfg(feature = "sse")]
 impl From<SseResponse> for AnyResponse {
     fn from(r: SseResponse) -> Self {
         AnyResponse(AnyResponseImpl::Sse(r))
     }
 }
 
+#[cfg(feature = "ws")]
 impl From<WsResponse> for AnyResponse {
     fn from(r: WsResponse) -> Self {
         AnyResponse(AnyResponseImpl::Ws(r))
@@ -216,8 +228,7 @@ impl From<WsResponse> for AnyResponse {
 /// Pool size and timeouts are controlled by `config`; use [`Config::default`] for sensible defaults.
 ///
 /// For HEAD requests, the handler is called normally but the response body is not sent.
-/// If the handler returns an [`SseResponse`], only the SSE headers are sent
-/// and the stream handler is not invoked.
+/// If the handler returns an `SseResponse` (behind the `sse` feature), only the SSE headers are sent and the stream handler is not invoked.
 ///
 /// Panics if any `config` field is zero.
 pub fn serve<F, R>(listener: TcpListener, config: Config, handler: F) -> !
@@ -518,6 +529,7 @@ fn handle_stream<F, R>(
                     return;
                 }
             }
+            #[cfg(feature = "sse")]
             AnyResponseImpl::Sse(SseResponse(sse_handler)) => {
                 if let Err(e) = send_sse_headers(&stream, &recv_date) {
                     log::error!("Failed to send SSE headers: {}", e);
@@ -562,6 +574,7 @@ fn handle_stream<F, R>(
                 }
                 return;
             }
+            #[cfg(feature = "ws")]
             AnyResponseImpl::Ws(WsResponse(ws_handler)) => {
                 let key = req
                     .upgradable()

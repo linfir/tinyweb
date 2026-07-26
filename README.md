@@ -17,8 +17,14 @@ probably fine behind a robust reverse proxy in production.
 - Built-in path traversal and injection protection
 - Automatic MIME type detection
 - HTTP/1.1 keep-alive
-- Server-Sent Events (SSE)
-- WebSockets (RFC 6455)
+- Server-Sent Events (SSE), behind the `sse` Cargo feature
+- WebSockets (RFC 6455), behind the `ws` Cargo feature
+
+Both are opt-in; enable them in `Cargo.toml`:
+
+```toml
+tinyweb = { version = "0.10", features = ["sse", "ws"] }
+```
 
 ## Limitations
 
