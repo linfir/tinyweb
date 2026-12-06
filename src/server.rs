@@ -58,6 +58,15 @@ pub struct Config {
     /// detached threads and are killed at process exit.
     /// Default: `Some(2 seconds)`.
     pub shutdown_timeout: Option<Duration>,
+    /// Makes [`serve_graceful`] stop on its own once no connection has been open for this long,
+    /// as if `stop` had been signaled.
+    /// Open SSE and WebSocket streams count, and so do idle keep-alive connections (until
+    /// `idle_timeout` closes them).
+    /// Connections already queued when it stops are served rather than rejected with a `503`,
+    /// so a socket-activated server (e.g. by systemd) can exit when unused without losing any.
+    /// Ignored by [`serve`].
+    /// Default: `None`.
+    pub stop_when_idle: Option<Duration>,
     /// Maximum WebSocket message size in bytes.
     /// A larger message closes the connection with status 1009.
     /// Default: 1048576 (1 MB).
@@ -80,6 +89,10 @@ impl Config {
             self.shutdown_timeout.is_none_or(|t| !t.is_zero()),
             "shutdown_timeout must be > 0; use None to wait indefinitely"
         );
+        assert!(
+            self.stop_when_idle.is_none_or(|t| !t.is_zero()),
+            "stop_when_idle must be > 0; use None to never stop when idle"
+        );
         #[cfg(feature = "ws")]
         assert!(
             self.max_ws_message_size > 0,
@@ -101,6 +114,7 @@ impl Default for Config {
             idle_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(5),
             shutdown_timeout: Some(Duration::from_secs(2)),
+            stop_when_idle: None,
             max_body_size: 64 * 1024,
             max_header_size: 8 * 1024,
             #[cfg(feature = "ws")]
@@ -114,6 +128,9 @@ impl Default for Config {
 // outlived shutdown_timeout, before detaching their worker threads.
 const SHUTDOWN_ABORT_GRACE: Duration = Duration::from_secs(1);
 
+// How often the stop watcher checks whether a busy server became idle.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
 // Process-wide request id counter; ids end access log lines as #id.
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -121,28 +138,37 @@ static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 // and cut their sockets if they outlive the drain timeout.
 // Sockets are shared with the workers via Arc, not try_clone'd fds.
 struct Drain {
-    conns: Mutex<HashMap<u64, Arc<TcpStream>>>,
+    conns: Mutex<Conns>,
     cv: Condvar,
     next_id: AtomicU64,
+}
+
+struct Conns {
+    map: HashMap<u64, Arc<TcpStream>>,
+    // When the last connection closed (or the server started).
+    idle_since: Instant,
 }
 
 impl Drain {
     fn new() -> Arc<Self> {
         Arc::new(Drain {
-            conns: Mutex::new(HashMap::new()),
+            conns: Mutex::new(Conns {
+                map: HashMap::new(),
+                idle_since: Instant::now(),
+            }),
             cv: Condvar::new(),
             next_id: AtomicU64::new(0),
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<u64, Arc<TcpStream>>> {
+    fn lock(&self) -> MutexGuard<'_, Conns> {
         self.conns.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     // Registers a connection; it stays in flight until the guard is dropped.
     fn register(self: &Arc<Self>, socket: Arc<TcpStream>) -> ConnGuard {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.lock().insert(id, socket);
+        self.lock().map.insert(id, socket);
         ConnGuard {
             drain: self.clone(),
             id,
@@ -156,14 +182,16 @@ impl Drain {
         match timeout {
             None => self
                 .cv
-                .wait_while(guard, |m| !m.is_empty())
+                .wait_while(guard, |c| !c.map.is_empty())
                 .unwrap_or_else(|e| e.into_inner())
+                .map
                 .len(),
             Some(t) => self
                 .cv
-                .wait_timeout_while(guard, t, |m| !m.is_empty())
+                .wait_timeout_while(guard, t, |c| !c.map.is_empty())
                 .unwrap_or_else(|e| e.into_inner())
                 .0
+                .map
                 .len(),
         }
     }
@@ -171,9 +199,15 @@ impl Drain {
     // Shuts down the sockets of all connections still in flight, so their
     // blocked reads and writes fail instead of holding up the drain.
     fn cut_sockets(&self) {
-        for s in self.lock().values() {
+        for s in self.lock().map.values() {
             let _ = s.shutdown(Shutdown::Both);
         }
+    }
+
+    // How long no connection has been open, or None if one is.
+    fn idle_time(&self) -> Option<Duration> {
+        let c = self.lock();
+        c.map.is_empty().then(|| c.idle_since.elapsed())
     }
 }
 
@@ -184,9 +218,10 @@ struct ConnGuard {
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        let mut m = self.drain.lock();
-        m.remove(&self.id);
-        if m.is_empty() {
+        let mut c = self.drain.lock();
+        c.map.remove(&self.id);
+        if c.map.is_empty() {
+            c.idle_since = Instant::now();
             self.drain.cv.notify_all();
         }
     }
@@ -277,6 +312,8 @@ where
 ///
 /// Pool size and timeouts are controlled by `config`; use [`Config::default`] for sensible defaults.
 ///
+/// With [`Config::stop_when_idle`], it also stops on its own when unused.
+///
 /// The stop signal wakes the accept loop by connecting to the listener's own
 /// address. If the listen address is not self-connectable (e.g. a firewall
 /// blocks it), shutdown is delayed until the next incoming connection.
@@ -303,39 +340,59 @@ pub fn serve_graceful<F, R>(
         .local_addr()
         .inspect_err(|e| log::warn!("Cannot get listener address to wake the accept loop: {}", e))
         .ok();
-    spawn_stop_watcher(stop, shutdown.clone(), wake_addr);
+    let idle_stop = Arc::new(AtomicBool::new(false));
+    let (woken_tx, woken_rx) = mpsc::channel::<()>();
+    spawn_stop_watcher(
+        stop,
+        shutdown.clone(),
+        wake_addr,
+        config
+            .stop_when_idle
+            .map(|limit| (limit, drain.clone(), idle_stop.clone())),
+        woken_tx,
+    );
+
+    let dispatch = |stream: TcpStream| {
+        let stream = Arc::new(stream);
+        let handler = handler.clone();
+        let config = config.clone();
+        let shutdown = shutdown.clone();
+        let write_timeout = config.write_timeout;
+        let guard = drain.register(stream.clone());
+        let job_stream = stream.clone();
+        if !pool.execute(move || {
+            // On failure, execute drops the closure, and with it the guard.
+            let _guard = guard;
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle_stream(job_stream, handler, &config, shutdown);
+            }))
+            .is_err()
+            {
+                log::error!("internal error: handle_stream panicked");
+            }
+        }) {
+            log::warn!("thread pool full, rejecting connection");
+            let _ = stream.set_write_timeout(Some(write_timeout));
+            send_error(&stream, StatusCode::ServiceUnavailable);
+        }
+    };
 
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
-                if shutdown.load(Ordering::SeqCst) {
+                if !shutdown.load(Ordering::SeqCst) {
+                    dispatch(stream);
+                    continue;
+                }
+                if idle_stop.load(Ordering::SeqCst) {
+                    // The wake connection or a client that just arrived.
+                    dispatch(stream);
+                } else {
                     // Likely the watcher's wake connection; a real client gets a 503.
                     let _ = stream.set_write_timeout(Some(config.write_timeout));
                     send_error(&stream, StatusCode::ServiceUnavailable);
-                    break;
                 }
-                let stream = Arc::new(stream);
-                let handler = handler.clone();
-                let config = config.clone();
-                let shutdown = shutdown.clone();
-                let write_timeout = config.write_timeout;
-                let guard = drain.register(stream.clone());
-                let job_stream = stream.clone();
-                if !pool.execute(move || {
-                    // On failure, execute drops the closure, and with it the guard.
-                    let _guard = guard;
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        handle_stream(job_stream, handler, &config, shutdown);
-                    }))
-                    .is_err()
-                    {
-                        log::error!("internal error: handle_stream panicked");
-                    }
-                }) {
-                    log::warn!("thread pool full, rejecting connection");
-                    let _ = stream.set_write_timeout(Some(write_timeout));
-                    send_error(&stream, StatusCode::ServiceUnavailable);
-                }
+                break;
             }
             Err(e) => {
                 if shutdown.load(Ordering::SeqCst) {
@@ -350,7 +407,18 @@ pub fn serve_graceful<F, R>(
         }
     }
 
-    reject_backlog(&listener, config.write_timeout);
+    if idle_stop.load(Ordering::SeqCst) {
+        // Serve what is queued, the wake connection included, so that nothing is left
+        // in a listening socket that outlives us (socket activation).
+        let _ = woken_rx.recv_timeout(Duration::from_secs(2));
+        if listener.set_nonblocking(true).is_ok() {
+            while let Ok((stream, _)) = listener.accept() {
+                dispatch(stream);
+            }
+        }
+    } else {
+        reject_backlog(&listener, config.write_timeout);
+    }
     drop(listener);
 
     let mut remaining = drain.wait(config.shutdown_timeout);
@@ -372,16 +440,41 @@ pub fn serve_graceful<F, R>(
     pool.join();
 }
 
-// Waits for the stop signal, then sets the shutdown flag (telling in-flight
-// connections to stop keep-alive and SSE handlers to wind down) and wakes the
-// blocking accept loop with a dummy connection.
+// Waits for the stop signal (or, with `idle`, for the server to stay idle long
+// enough), then sets the shutdown flag (telling in-flight connections to stop
+// keep-alive and SSE handlers to wind down) and wakes the blocking accept loop
+// with a dummy connection.
+// Signals `woken` once that connection is queued.
 fn spawn_stop_watcher(
     stop: mpsc::Receiver<()>,
     shutdown: Arc<AtomicBool>,
     addr: Option<SocketAddr>,
+    idle: Option<(Duration, Arc<Drain>, Arc<AtomicBool>)>,
+    woken: mpsc::Sender<()>,
 ) {
     std::thread::spawn(move || {
-        let _ = stop.recv();
+        match idle {
+            None => {
+                let _ = stop.recv();
+            }
+            Some((limit, drain, idle_stop)) => loop {
+                let wait = match drain.idle_time() {
+                    Some(t) if t >= limit => {
+                        log::info!("Idle for {:?}, stopping", limit);
+                        idle_stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    Some(t) => limit - t,
+                    None => IDLE_POLL_INTERVAL.min(limit),
+                };
+                if !matches!(
+                    stop.recv_timeout(wait),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    break;
+                }
+            },
+        }
         shutdown.store(true, Ordering::SeqCst);
         let Some(mut addr) = addr else { return };
         if addr.ip().is_unspecified() {
@@ -394,6 +487,7 @@ fn spawn_stop_watcher(
         if let Err(e) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
             log::error!("Cannot wake accept loop: {}", e);
         }
+        let _ = woken.send(());
     });
 }
 
@@ -729,6 +823,16 @@ fn sanitize_field(s: &str) -> String {
 fn test_validate_rejects_zero_shutdown_timeout() {
     let config = Config {
         shutdown_timeout: Some(Duration::ZERO),
+        ..Config::default()
+    };
+    config.validate();
+}
+
+#[test]
+#[should_panic(expected = "stop_when_idle must be > 0")]
+fn test_validate_rejects_zero_stop_when_idle() {
+    let config = Config {
+        stop_when_idle: Some(Duration::ZERO),
         ..Config::default()
     };
     config.validate();

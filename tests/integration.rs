@@ -253,6 +253,46 @@ fn test_shutdown_drains_idle_keep_alive_promptly() {
 }
 
 #[test]
+fn test_stop_when_idle() {
+    let mut config = Config::default();
+    config.stop_when_idle = Some(Duration::from_millis(300));
+    let (port, _stop_tx, join) = start_server_graceful(
+        |_req| Response::ok(tinyweb::ContentType::PLAIN, "ok"),
+        config,
+    );
+
+    let resp = raw_request(port, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(status_line(&resp).contains("200"), "response: {}", resp);
+    let start = std::time::Instant::now();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!join.is_finished(), "stopped before the idle time");
+    join.join().unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "idle stop took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn test_stop_when_idle_waits_for_open_connection() {
+    let mut config = Config::default();
+    config.stop_when_idle = Some(Duration::from_millis(100));
+    let (port, _stop_tx, join) = start_server_graceful(
+        |_req| {
+            std::thread::sleep(Duration::from_millis(800));
+            Response::ok(tinyweb::ContentType::PLAIN, "ok")
+        },
+        config,
+    );
+
+    let resp = raw_request(port, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(status_line(&resp).contains("200"), "response: {}", resp);
+    assert!(!join.is_finished(), "stopped while a request was in flight");
+    join.join().unwrap();
+}
+
+#[test]
 fn test_shutdown_timeout_cuts_stuck_connection() {
     let mut config = Config::default();
     config.shutdown_timeout = Some(Duration::from_millis(200));
