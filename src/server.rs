@@ -65,6 +65,8 @@ pub struct Config {
     /// Connections arriving after it stay queued rather than being rejected with a `503`,
     /// so a socket-activated server (e.g. by systemd) can exit when unused without losing any.
     /// Needs the listen address to be self-connectable (see [`serve_graceful`]).
+    /// Dropping every sender of `stop` still stops the server at once, so keep one alive.
+    /// See `examples/socket_activation.rs`.
     /// Ignored by [`serve`].
     /// Default: `None`.
     pub stop_when_idle: Option<Duration>,
@@ -314,9 +316,10 @@ where
 /// [`StatusCode::ServiceUnavailable`] response, and the function waits for all in-flight
 /// requests to complete before returning.
 ///
-/// Pool size and timeouts are controlled by `config`; use [`Config::default`] for sensible defaults.
+/// With [`Config::stop_when_idle`], it also returns on its own once unused.
+/// Nothing is in flight then, and pending connections are left queued rather than rejected.
 ///
-/// With [`Config::stop_when_idle`], it also stops on its own when unused.
+/// Pool size and timeouts are controlled by `config`; use [`Config::default`] for sensible defaults.
 ///
 /// The stop signal wakes the accept loop by connecting to the listener's own
 /// address. If the listen address is not self-connectable (e.g. a firewall

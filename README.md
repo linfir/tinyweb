@@ -92,6 +92,7 @@ See the [`examples/`](examples/) directory:
 - [`ws_echo.rs`](examples/ws_echo.rs) WebSocket echo with a browser test page
 - [`routing.rs`](examples/routing.rs) path routing with [`matchit`](https://crates.io/crates/matchit)
 - [`graceful_shutdown.rs`](examples/graceful_shutdown.rs) graceful shutdown via a `/quit` route
+- [`socket_activation.rs`](examples/socket_activation.rs) systemd socket activation, exiting when unused
 
 ## License
 

@@ -2,7 +2,7 @@
 name = "tinyweb"
 version = "0.11.1"
 edition = "2024"
-description = "Minimal synchronous HTTP/1.1 server with SSE support"
+description = "Minimal synchronous HTTP/1.1 server, with optional SSE and WebSocket support"
 license = "MIT"
 keywords = ["http", "server", "sse", "web", "minimal"]
 categories = ["web-programming::http-server", "network-programming"]
@@ -15,6 +15,7 @@ log = "0.4.4"
 [dev-dependencies]
 ctrlc = "3"
 env_logger = "0.11.11"
+listenfd = "1.0.2"
 matchit = "0.9.2"
 
 [features]
