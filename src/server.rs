@@ -58,12 +58,13 @@ pub struct Config {
     /// detached threads and are killed at process exit.
     /// Default: `Some(2 seconds)`.
     pub shutdown_timeout: Option<Duration>,
-    /// Makes [`serve_graceful`] stop on its own once no connection has been open for this long,
-    /// as if `stop` had been signaled.
+    /// Makes [`serve_graceful`] return on its own once no connection has been open for this long.
     /// Open SSE and WebSocket streams count, and so do idle keep-alive connections (until
     /// `idle_timeout` closes them).
-    /// Connections already queued when it stops are served rather than rejected with a `503`,
+    /// A connection queued at that moment cancels the stop and is served normally.
+    /// Connections arriving after it stay queued rather than being rejected with a `503`,
     /// so a socket-activated server (e.g. by systemd) can exit when unused without losing any.
+    /// Needs the listen address to be self-connectable (see [`serve_graceful`]).
     /// Ignored by [`serve`].
     /// Default: `None`.
     pub stop_when_idle: Option<Duration>,
@@ -130,6 +131,9 @@ const SHUTDOWN_ABORT_GRACE: Duration = Duration::from_secs(1);
 
 // How often the stop watcher checks whether a busy server became idle.
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+// Timeout for the stop watcher's connection waking the accept loop.
+const WAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 // Process-wide request id counter; ids end access log lines as #id.
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -339,17 +343,26 @@ pub fn serve_graceful<F, R>(
     let wake_addr = listener
         .local_addr()
         .inspect_err(|e| log::warn!("Cannot get listener address to wake the accept loop: {}", e))
-        .ok();
-    let idle_stop = Arc::new(AtomicBool::new(false));
-    let (woken_tx, woken_rx) = mpsc::channel::<()>();
+        .ok()
+        .map(loopback_if_unspecified);
+    let idle_limit = config.stop_when_idle.filter(|_| {
+        wake_addr.is_some() || {
+            log::warn!("stop_when_idle disabled: the accept loop cannot be woken");
+            false
+        }
+    });
+    let wake_slot = Arc::new(Mutex::new(None));
+    let (idle_ack, idle_ack_rx) = mpsc::channel::<()>();
     spawn_stop_watcher(
         stop,
         shutdown.clone(),
         wake_addr,
-        config
-            .stop_when_idle
-            .map(|limit| (limit, drain.clone(), idle_stop.clone())),
-        woken_tx,
+        idle_limit.map(|limit| IdleWatch {
+            limit,
+            drain: drain.clone(),
+            wake_slot: wake_slot.clone(),
+            ack: idle_ack_rx,
+        }),
     );
 
     let dispatch = |stream: TcpStream| {
@@ -377,22 +390,39 @@ pub fn serve_graceful<F, R>(
         }
     };
 
+    let mut idle_stopped = false;
     loop {
         match listener.accept() {
-            Ok((stream, _)) => {
-                if !shutdown.load(Ordering::SeqCst) {
-                    dispatch(stream);
-                    continue;
-                }
-                if idle_stop.load(Ordering::SeqCst) {
-                    // The wake connection or a client that just arrived.
-                    dispatch(stream);
-                } else {
+            Ok((stream, peer)) => {
+                if shutdown.load(Ordering::SeqCst) {
                     // Likely the watcher's wake connection; a real client gets a 503.
                     let _ = stream.set_write_timeout(Some(config.write_timeout));
                     send_error(&stream, StatusCode::ServiceUnavailable);
+                    break;
                 }
-                break;
+                let Some(limit) = idle_limit else {
+                    dispatch(stream);
+                    continue;
+                };
+                if !is_wake(&wake_slot, peer) {
+                    dispatch(stream);
+                    continue;
+                }
+                // The watcher proposes an idle stop: commit only if no connection is open
+                // or queued, else cancel it.
+                drop(stream);
+                if drain.idle_time().is_some_and(|t| t >= limit) {
+                    match try_accept(&listener) {
+                        Some(stream) => dispatch(stream),
+                        None => {
+                            log::info!("Idle for {:?}, stopping", limit);
+                            shutdown.store(true, Ordering::SeqCst);
+                            idle_stopped = true;
+                            break;
+                        }
+                    }
+                }
+                let _ = idle_ack.send(());
             }
             Err(e) => {
                 if shutdown.load(Ordering::SeqCst) {
@@ -407,16 +437,9 @@ pub fn serve_graceful<F, R>(
         }
     }
 
-    if idle_stop.load(Ordering::SeqCst) {
-        // Serve what is queued, the wake connection included, so that nothing is left
-        // in a listening socket that outlives us (socket activation).
-        let _ = woken_rx.recv_timeout(Duration::from_secs(2));
-        if listener.set_nonblocking(true).is_ok() {
-            while let Ok((stream, _)) = listener.accept() {
-                dispatch(stream);
-            }
-        }
-    } else {
+    // After an idle stop, connections arriving from now on stay queued, for the next
+    // instance of a socket-activated server.
+    if !idle_stopped {
         reject_backlog(&listener, config.write_timeout);
     }
     drop(listener);
@@ -440,32 +463,42 @@ pub fn serve_graceful<F, R>(
     pool.join();
 }
 
-// Waits for the stop signal (or, with `idle`, for the server to stay idle long
-// enough), then sets the shutdown flag (telling in-flight connections to stop
-// keep-alive and SSE handlers to wind down) and wakes the blocking accept loop
-// with a dummy connection.
-// Signals `woken` once that connection is queued.
+struct IdleWatch {
+    limit: Duration,
+    drain: Arc<Drain>,
+    // Local address of the wake connection proposing an idle stop.
+    wake_slot: Arc<Mutex<Option<SocketAddr>>>,
+    // Receives a message when the accept loop cancels the proposal.
+    ack: mpsc::Receiver<()>,
+}
+
+// Waits for the stop signal, then sets the shutdown flag (telling in-flight
+// connections to stop keep-alive and SSE handlers to wind down) and wakes the
+// blocking accept loop with a dummy connection.
+// With `idle`, it also proposes an idle stop to the accept loop each time the
+// server has stayed idle long enough, and exits once the accept loop takes it.
 fn spawn_stop_watcher(
     stop: mpsc::Receiver<()>,
     shutdown: Arc<AtomicBool>,
     addr: Option<SocketAddr>,
-    idle: Option<(Duration, Arc<Drain>, Arc<AtomicBool>)>,
-    woken: mpsc::Sender<()>,
+    idle: Option<IdleWatch>,
 ) {
     std::thread::spawn(move || {
-        match idle {
-            None => {
-                let _ = stop.recv();
-            }
-            Some((limit, drain, idle_stop)) => loop {
-                let wait = match drain.idle_time() {
-                    Some(t) if t >= limit => {
-                        log::info!("Idle for {:?}, stopping", limit);
-                        idle_stop.store(true, Ordering::SeqCst);
-                        break;
+        match (idle, addr) {
+            (Some(idle), Some(addr)) => loop {
+                let wait = match idle.drain.idle_time() {
+                    Some(t) if t >= idle.limit => {
+                        if propose_idle_stop(addr, &idle.wake_slot) {
+                            // The accept loop hangs up when it takes the proposal.
+                            if idle.ack.recv().is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        IDLE_POLL_INTERVAL.min(idle.limit)
                     }
-                    Some(t) => limit - t,
-                    None => IDLE_POLL_INTERVAL.min(limit),
+                    Some(t) => idle.limit - t,
+                    None => IDLE_POLL_INTERVAL.min(idle.limit),
                 };
                 if !matches!(
                     stop.recv_timeout(wait),
@@ -474,21 +507,67 @@ fn spawn_stop_watcher(
                     break;
                 }
             },
+            _ => {
+                let _ = stop.recv();
+            }
         }
         shutdown.store(true, Ordering::SeqCst);
-        let Some(mut addr) = addr else { return };
-        if addr.ip().is_unspecified() {
-            addr.set_ip(if addr.is_ipv4() {
-                IpAddr::V4(Ipv4Addr::LOCALHOST)
-            } else {
-                IpAddr::V6(Ipv6Addr::LOCALHOST)
-            });
-        }
-        if let Err(e) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+        let Some(addr) = addr else { return };
+        if let Err(e) = TcpStream::connect_timeout(&addr, WAKE_CONNECT_TIMEOUT) {
             log::error!("Cannot wake accept loop: {}", e);
         }
-        let _ = woken.send(());
     });
+}
+
+// Wakes the accept loop with a connection whose address it records in `slot`.
+// The lock is held while connecting, so the accept loop cannot see the
+// connection before its address.
+fn propose_idle_stop(addr: SocketAddr, slot: &Mutex<Option<SocketAddr>>) -> bool {
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    match TcpStream::connect_timeout(&addr, WAKE_CONNECT_TIMEOUT).and_then(|s| s.local_addr()) {
+        Ok(local) => {
+            *slot = Some(local);
+            true
+        }
+        Err(e) => {
+            log::error!("Cannot wake accept loop: {}", e);
+            false
+        }
+    }
+}
+
+// Whether `peer` is the connection proposing an idle stop; consumes the proposal if so.
+fn is_wake(slot: &Mutex<Option<SocketAddr>>, peer: SocketAddr) -> bool {
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let wake = *slot == Some(peer);
+    if wake {
+        *slot = None;
+    }
+    wake
+}
+
+// Accepts a queued connection without blocking, if there is one.
+fn try_accept(listener: &TcpListener) -> Option<TcpStream> {
+    listener.set_nonblocking(true).ok()?;
+    let res = listener.accept();
+    if let Err(e) = listener.set_nonblocking(false) {
+        log::warn!("Cannot set listener back to blocking mode: {}", e);
+    }
+    // On some platforms the accepted socket inherits nonblocking mode.
+    let (stream, _) = res.ok()?;
+    stream.set_nonblocking(false).ok()?;
+    Some(stream)
+}
+
+fn loopback_if_unspecified(mut addr: SocketAddr) -> SocketAddr {
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        });
+    }
+    addr
 }
 
 // Replies 503 to connections still queued in the kernel accept backlog,

@@ -255,7 +255,7 @@ fn test_shutdown_drains_idle_keep_alive_promptly() {
 #[test]
 fn test_stop_when_idle() {
     let mut config = Config::default();
-    config.stop_when_idle = Some(Duration::from_millis(300));
+    config.stop_when_idle = Some(Duration::from_millis(500));
     let (port, _stop_tx, join) = start_server_graceful(
         |_req| Response::ok(tinyweb::ContentType::PLAIN, "ok"),
         config,
@@ -290,6 +290,53 @@ fn test_stop_when_idle_waits_for_open_connection() {
     assert!(status_line(&resp).contains("200"), "response: {}", resp);
     assert!(!join.is_finished(), "stopped while a request was in flight");
     join.join().unwrap();
+}
+
+#[test]
+fn test_stop_when_idle_still_obeys_stop() {
+    let mut config = Config::default();
+    config.stop_when_idle = Some(Duration::from_secs(60));
+    let (_port, stop_tx, join) = start_server_graceful(
+        |_req| Response::ok(tinyweb::ContentType::PLAIN, "ok"),
+        config,
+    );
+
+    let start = std::time::Instant::now();
+    stop_tx.send(()).unwrap();
+    join.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn test_stop_when_idle_leaves_later_connections_queued() {
+    // A second listener handle stands in for systemd keeping the socket open.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let spare = listener.try_clone().unwrap();
+    let serve = |listener| {
+        let mut config = Config::default();
+        config.stop_when_idle = Some(Duration::from_millis(100));
+        let (_stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        tinyweb::serve_graceful(
+            listener,
+            config,
+            |_req| Response::ok(tinyweb::ContentType::PLAIN, "ok"),
+            stop_rx,
+        );
+    };
+
+    serve(listener);
+    // Queued while no instance is running.
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let next = std::thread::spawn(move || serve(spare));
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(status_line(&resp).contains("200"), "response: {}", resp);
+    next.join().unwrap();
 }
 
 #[test]
