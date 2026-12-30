@@ -430,7 +430,12 @@ impl Head {
 
         let path = enc::percent_decode(path)?;
 
-        if path.contains('\0') || path.contains('\\') || path.split('/').any(|seg| seg == "..") {
+        // `//` could give an absolute path once a prefix is stripped
+        if path.contains('\0')
+            || path.contains('\\')
+            || path.contains("//")
+            || path.split('/').any(|seg| seg == "..")
+        {
             return None;
         }
 
@@ -616,6 +621,15 @@ fn test_parse_rejects_dot_dot_segments() {
     assert!(Head::parse(b"GET /foo/.. HTTP/1.1").is_none());
     assert!(Head::parse(b"GET /../etc/passwd HTTP/1.1").is_none());
     assert!(Head::parse(b"GET /foo/%2e%2e/bar HTTP/1.1").is_none());
+}
+
+#[test]
+fn test_parse_rejects_double_slashes() {
+    assert!(Head::parse(b"GET //etc/passwd HTTP/1.1").is_none());
+    assert!(Head::parse(b"GET /foo//bar HTTP/1.1").is_none());
+    assert!(Head::parse(b"GET /foo// HTTP/1.1").is_none());
+    let head = Head::parse(b"GET /foo/?u=http://bar HTTP/1.1").unwrap();
+    assert_eq!(head.path, "/foo/");
 }
 
 #[test]
